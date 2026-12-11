@@ -26,6 +26,10 @@ import tracing  # noqa: E402
 
 TRACING_ON = tracing.setup()
 
+import router_trace  # noqa: E402
+
+router_trace.install()  # no-op unless OPENAI_BASE_URL is set
+
 import litellm  # noqa: E402
 import uvicorn  # noqa: E402
 from crewai import Agent, Task  # noqa: E402
@@ -464,6 +468,7 @@ async def agent_card():
 async def a2a(request: Request):
     body = await request.json()
     rpc_id, method = body.get("id"), body.get("method")
+    router_trace.set_traceparent(request.headers.get("traceparent"))
     if method != "message/send":
         return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "error": {
             "code": -32601, "message": f"method not supported: {method}; use message/send"}})
@@ -471,7 +476,8 @@ async def a2a(request: Request):
     text = " ".join(p.get("text", "") for p in msg.get("parts", []) if isinstance(p, dict)).strip()
     context_id = msg.get("contextId") or msg.get("messageId") or f"a2a-{int(time.time())}"
     req = _parse_a2a_text(text, fallback_id=context_id)
-    log(f"A2A message/send: run {req.id}" + (f", kill_on_dataset {req.kill_on_dataset}"
+    log(f"A2A message/send: run {req.id} (traceparent "
+        f"{'present' if request.headers.get('traceparent') else 'absent'})" + (f", kill_on_dataset {req.kill_on_dataset}"
                                              if req.kill_on_dataset else ""))
     code, result, message = await run_or_attach(req, A2A_WAIT_SECONDS)
     state = {200: "completed", 202: "working"}.get(code, "failed")
