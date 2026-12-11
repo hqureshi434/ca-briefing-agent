@@ -19,6 +19,9 @@ def setup() -> bool:
     """Configure tracing if an OTLP endpoint is set. Returns True if tracing is on."""
     if not os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"):
         return False
+    if os.environ.get("BRIEFING_OTEL", "on").lower() == "off":
+        print(">>> Tracing: app instrumentation off (BRIEFING_OTEL=off)", flush=True)
+        return False
 
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
