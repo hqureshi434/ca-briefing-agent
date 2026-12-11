@@ -160,9 +160,20 @@ def llm(prompt: str, usage: dict, max_tokens: int = 400) -> str:
     """One LLM call from inside a tool; adds its token counts to `usage`."""
     # Reasoning models (e.g. a router's default) spend tokens thinking before they answer:
     # MAX_TOKENS_SCALE raises every cap so the answer isn't cut to nothing.
-    resp = completion(model=MODEL, messages=[{"role": "user", "content": prompt}],
-                      max_tokens=max_tokens * MAX_TOKENS_SCALE, temperature=0.2,
-                      metadata={"source": "tool"})
+    # A router that requires a live flow may not recognise a just-arrived request's trace for
+    # a moment (seen right after a resume). The CrewAI runner turns a tool exception into an
+    # error message for the agent instead of a retry, so retry that error here.
+    for attempt in range(6):
+        try:
+            resp = completion(model=MODEL, messages=[{"role": "user", "content": prompt}],
+                              max_tokens=max_tokens * MAX_TOKENS_SCALE, temperature=0.2,
+                              metadata={"source": "tool"})
+            break
+        except Exception as e:  # noqa: BLE001
+            if "live flow" not in str(e) or attempt == 5:
+                raise
+            log(f"LLM router: flow not live yet, retrying in 3 s (attempt {attempt + 1}/5)")
+            time.sleep(3)
     if resp.usage:
         usage["prompt"] += resp.usage.prompt_tokens or 0
         usage["completion"] += resp.usage.completion_tokens or 0
