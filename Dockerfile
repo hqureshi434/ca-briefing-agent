@@ -6,6 +6,6 @@ RUN uv sync --frozen --no-install-project
 COPY . .
 # Secrets and Catalyst endpoints (OPENAI_*, DAPR_GRPC_ENDPOINT, DAPR_HTTP_ENDPOINT,
 # DAPR_API_TOKEN) come from Nasiko secrets at runtime, never from this image.
-ENV APP_PORT=8000 BRIEFING_DB=/workspace/briefing.relate PYTHONUNBUFFERED=1
+ENV APP_PORT=8000 BRIEFING_DB=/tmp/briefing.relate PYTHONUNBUFFERED=1
 EXPOSE 8000
 CMD [".venv/bin/python", "app.py"]
