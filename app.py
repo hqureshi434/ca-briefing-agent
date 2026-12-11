@@ -46,6 +46,7 @@ import data_ca  # noqa: E402
 import graph  # noqa: E402
 
 MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+MAX_TOKENS_SCALE = max(1, int(os.environ.get("MAX_TOKENS_SCALE", "1")))
 # Behind an OpenAI-compatible router (OPENAI_BASE_URL set, e.g. on Nasiko), send every model
 # through litellm's OpenAI provider: a bare "gemini-..." name would otherwise go to Google.
 if os.environ.get("OPENAI_BASE_URL") and "/" not in MODEL:
@@ -156,8 +157,11 @@ litellm.success_callback = [*litellm.success_callback, _agent_turn_metrics]
 
 def llm(prompt: str, usage: dict, max_tokens: int = 400) -> str:
     """One LLM call from inside a tool; adds its token counts to `usage`."""
+    # Reasoning models (e.g. a router's default) spend tokens thinking before they answer:
+    # MAX_TOKENS_SCALE raises every cap so the answer isn't cut to nothing.
     resp = completion(model=MODEL, messages=[{"role": "user", "content": prompt}],
-                      max_tokens=max_tokens, temperature=0.2, metadata={"source": "tool"})
+                      max_tokens=max_tokens * MAX_TOKENS_SCALE, temperature=0.2,
+                      metadata={"source": "tool"})
     if resp.usage:
         usage["prompt"] += resp.usage.prompt_tokens or 0
         usage["completion"] += resp.usage.completion_tokens or 0
@@ -439,10 +443,12 @@ _CARD = pathlib.Path(__file__).with_name("AgentCard.json")
 def _parse_a2a_text(text: str, fallback_id: str) -> RunRequest:
     opts = dict(re.findall(r"\b(id|kill_on_dataset)=(\S+)", text))
     q = re.search(r"\bquestion=(.+)", text, re.S)
-    question = q.group(1).strip() if q else re.sub(r"\b(id|kill_on_dataset)=\S+", "", text).strip()
+    # Only an explicit question= replaces the demo question: hosts may prepend their own text
+    # (Nasiko adds a "Current date and time: ..." preamble to the message).
+    question = q.group(1).strip() if q else DEMO_QUESTION
     kill = opts.get("kill_on_dataset")
     return RunRequest(id=opts.get("id") or fallback_id,
-                      question=question if len(question) > 15 else DEMO_QUESTION,
+                      question=question or DEMO_QUESTION,
                       kill_on_dataset=int(kill) if kill and kill.isdigit() else None)
 
 
