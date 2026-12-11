@@ -272,6 +272,19 @@ and returns the brief. Step starts for that run: datasets 1-3 once each, dataset
 (killed, then resumed), 5 and 6 once; the brief cites all 6 datasets. Both requests appear in
 `nasiko observe sessions` (before: 23 s, 4,505 tokens; after: 39 s, 9,654 tokens).
 
+**Nasiko traces:** each A2A request is its own session in Nasiko's observability, with latency,
+tokens and cost. For `nasiko-ev-2`: before the crash, 23 s and 4,505 tokens (datasets 1 to 3
+and the start of 4); after the restart, 39 s and 9,654 tokens (dataset 4 again, 5, 6 and the
+brief). The finished datasets were not paid for twice.
+
+**Finding: router vs durable execution.** Nasiko's LLM router accepts a model call only if it
+carries the trace context of a live A2A request. Durable execution breaks that assumption: the
+steps run in Diagrid workflow activities outside any request, and after a crash the resumed
+run has no request at all. The workaround here forwards the latest request's `traceparent`,
+holds model calls until a request arrives (re-sending the same `id`), and retries the brief
+window right after a resume when the router doesn't yet recognise the new request. A
+documented way for durable or background agents to open a flow would remove the need for this.
+
 **Platform behavior the code handles:**
 - Read-only filesystem and an unwritable `HOME`: `runtime_env.py` picks a writable folder
   (`/dev/shm` there) for `HOME` and the graph. The graph does not survive a restart (writable
@@ -305,6 +318,16 @@ and returns the brief. Step starts for that run: datasets 1-3 once each, dataset
   run ID reaches `summarize_dataset` as a tool argument the LLM copies from the task. The tool logs
   the run ID it received, so a mismatch would be visible.
 
+## Technologies
+
+- **Diagrid Catalyst** (Dapr Workflows): durable execution; each dataset is a checkpointed step.
+- **CrewAI**: the agent, run as a durable workflow by Diagrid's `DaprWorkflowAgentRunner`.
+- **Relate by Neo4j** (`relate-db`): embedded graph of runs, datasets and findings (Cypher).
+- **Nasiko**: hosting as an A2A agent, LLM routing, and traces per request (branch merged
+  from `nasiko-deploy`).
+- **OpenAI** `gpt-4o-mini` via litellm; optional **OpenTelemetry** (OpenLLMetry instrumentors).
+- **data.ca.gov** CKAN API (public, read-only); FastAPI and uvicorn.
+
 ## Credits
 
 - Started from Diagrid's CrewAI quickstart:
@@ -312,13 +335,16 @@ and returns the brief. Step starts for that run: datasets 1-3 once each, dataset
   `agents/crewai`, commit `2db163b` (`crash_test.py`). The attach-on-resend and self-kill patterns
   come from there. Built on the day: the briefing tools, the data.ca.gov access layer
   (`data_ca.py`), the `kill_on_dataset` trigger, the Relate graph (`graph.py`), optional
-  OpenTelemetry tracing (`tracing.py`), the brief checks, and this README.
+  OpenTelemetry tracing (`tracing.py`), the brief checks, the Nasiko deployment
+  (A2A endpoint, `runtime_env.py`, `router_trace.py`), and this README.
 - OpenTelemetry instrumentation for CrewAI and OpenAI from
   [OpenLLMetry](https://github.com/traceloop/openllmetry) (`opentelemetry-instrumentation-crewai`,
   `opentelemetry-instrumentation-openai`).
 - [CrewAI](https://github.com/crewAIInc/crewAI) and Diagrid's `diagrid` Python SDK
   (`DaprWorkflowAgentRunner`).
 - [Relate by Neo4j](https://github.com/relatedb/relate) (`relate-db`).
+- [Nasiko](https://nasiko.com): agent hosting, LLM router and observability; the `nasiko` CLI
+  and its A2A agent-card format (`AgentCard.json`).
 - Data from [data.ca.gov](https://data.ca.gov):
   - [Vehicle Fuel Type Count by Zip Code](https://data.ca.gov/dataset/vehicle-fuel-type-count-by-zip-code) (California Department of Motor Vehicles)
   - [Awarded NEVI 1-3 Stations (July 14 2026)](https://data.ca.gov/dataset/awarded-nevi-1-3-stations-july-14-2026) (California Energy Commission)
