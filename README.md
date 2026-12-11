@@ -114,6 +114,53 @@ The first call logs `Attaching to the existing run brief-ev-10` and returns the 
 ID appears in the Diagrid console under Workflows (`ca-briefing-agent` / `brief-ev-10`); its History
 tab lists the run's recorded activities from before and after the crash.
 
+## What a crash costs
+
+**Measured** on one full run (`brief-ev-4`, Dec 11, 2026, `gpt-4o-mini`, no crash). Every LLM step
+logs a `METRICS` line with wall-clock seconds and the prompt and completion token counts from the
+API response. Dollar figures are **estimates**: measured tokens × OpenAI's list price for
+gpt-4o-mini, $0.15 per 1M input tokens and $0.60 per 1M output tokens
+([source](https://developers.openai.com/api/docs/models/gpt-4o-mini)). Agent planning turns
+(made inside Diagrid's runner) are measured too, through a litellm callback.
+
+| Step | Seconds | Input tokens | Output tokens | Est. cost (USD) |
+| --- | ---: | ---: | ---: | ---: |
+| Agent turn 1 (calls `find_datasets`) | 1.95 | 616 | 37 | 0.000115 |
+| Agent turn 2 (plans the six dataset calls) | 4.51 | 824 | 391 | 0.000358 |
+| Dataset 1: Vehicle Fuel Type Count by Zip Code | 8.93 | 734 | 157 | 0.000204 |
+| Dataset 2: Awarded NEVI 1-3 Stations | 7.29 | 851 | 153 | 0.000219 |
+| Dataset 3: AFDC EV Charging Stations near AFCs | 4.00 | 713 | 131 | 0.000186 |
+| Dataset 4: Vehicle Fuel Economy | 2.99 | 397 | 121 | 0.000132 |
+| Dataset 5: Clean Transportation Program | 6.28 | 1,062 | 137 | 0.000241 |
+| Dataset 6: EVSE Deployment and Grid Evaluation | 4.89 | 958 | 147 | 0.000232 |
+| Agent turn 3 (calls `write_brief`) | 11.99 | 2,400 | 1,224 | 0.001094 |
+| `write_brief` | 6.51 | 1,290 | 454 | 0.000466 |
+| **Full run (LLM steps)** | **59.34** | **9,845** | **2,952** | **0.003247** |
+
+The whole request took 66 seconds end to end (measured), including data fetching and workflow overhead
+outside the LLM steps.
+
+**A crash on dataset 5.** Without durability, the run starts over, so everything finished before
+dataset 5 is done again: agent turns 1 and 2 plus datasets 1 to 4. **That is 29.67 seconds, 5,125
+tokens, and about $0.0012 (estimate) of repeated work.** With Diagrid, that repeated work is zero:
+finished steps are replayed from recorded history. In both cases the interrupted step itself
+(dataset 5) runs again from its start.
+
+**Scaled up (scenario, not measured).** An analyst runs 50 briefs a day, and 5% crash, so about
+2.5 crashes a day. Assuming each crash lands on dataset 5 (the crash rate and position are
+assumptions; the per-crash numbers are the measured ones above):
+
+| Per day, without durability | Value |
+| --- | ---: |
+| Repeated work time | 2.5 × 29.67 s ≈ **74 seconds** |
+| Repeated tokens | 2.5 × 5,125 ≈ **12,800 tokens** |
+| Repeated model cost (estimate) | 2.5 × $0.0012 ≈ **$0.003** |
+
+**Honest reading.** With a model as cheap as gpt-4o-mini, the dollars are negligible. The real cost of a
+crash is time: about 30 seconds of repeated work, plus a person rerunning the job. Repeated work grows
+with the number of datasets, the size of the prompts, and the model's price, while with Diagrid it stays
+at zero.
+
 ## Configuration
 
 | Variable | Purpose | Default |
@@ -123,6 +170,7 @@ tab lists the run's recorded activities from before and after the crash.
 | `SUMMARY_DELAY_SECONDS` | Optional pause inside each summary, to widen the crash window | `0` |
 | `CRASH_WAIT_SECONDS` | How long `POST /crash/run` waits before answering 202 | `600` |
 | `BRIEFING_DB` | Folder for the Relate graph | `briefing.relate` |
+| `PRICE_IN_PER_M`, `PRICE_OUT_PER_M` | USD per 1M input and output tokens, for the cost estimates in `METRICS` lines | `0.15`, `0.60` |
 
 ## Model
 

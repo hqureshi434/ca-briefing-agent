@@ -22,6 +22,7 @@ from crewai.tools import tool
 from dapr.ext.workflow import DaprWorkflowClient
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+import litellm
 from litellm import completion
 from pydantic import BaseModel
 
@@ -54,9 +55,46 @@ def log(msg: str) -> None:
     print(f">>> {msg}", flush=True)
 
 
-def llm(prompt: str, max_tokens: int = 400) -> str:
+# ── Cost metrics ─────────────────────────────────────────────────────────
+# Estimated dollars per step, from token counts in the API response. Defaults are gpt-4o-mini
+# list prices (USD per 1M tokens): https://developers.openai.com/api/docs/models/gpt-4o-mini
+PRICE_IN_PER_M = float(os.environ.get("PRICE_IN_PER_M", "0.15"))
+PRICE_OUT_PER_M = float(os.environ.get("PRICE_OUT_PER_M", "0.60"))
+
+
+def est_cost(prompt_tokens: int, completion_tokens: int) -> float:
+    return (prompt_tokens * PRICE_IN_PER_M + completion_tokens * PRICE_OUT_PER_M) / 1_000_000
+
+
+def log_metrics(step: str, seconds: float, prompt_tokens: int, completion_tokens: int) -> None:
+    log(f"METRICS step={step} seconds={seconds:.2f} prompt_tokens={prompt_tokens} "
+        f"completion_tokens={completion_tokens} "
+        f"est_cost_usd={est_cost(prompt_tokens, completion_tokens):.6f}")
+
+
+def _agent_turn_metrics(kwargs, response, start_time, end_time) -> None:
+    """litellm success callback: logs the agent's own planning turns (made inside Diagrid's
+    runner, not by our tools), so the cost of redoing work includes them too."""
+    meta = (kwargs.get("litellm_params") or {}).get("metadata") or {}
+    if meta.get("source") == "tool":
+        return  # tool calls are measured inside the tool, per step
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return
+    log_metrics("agent-turn", (end_time - start_time).total_seconds(),
+                usage.prompt_tokens or 0, usage.completion_tokens or 0)
+
+
+litellm.success_callback = [*litellm.success_callback, _agent_turn_metrics]
+
+
+def llm(prompt: str, usage: dict, max_tokens: int = 400) -> str:
+    """One LLM call from inside a tool; adds its token counts to `usage`."""
     resp = completion(model=MODEL, messages=[{"role": "user", "content": prompt}],
-                      max_tokens=max_tokens, temperature=0.2)
+                      max_tokens=max_tokens, temperature=0.2, metadata={"source": "tool"})
+    if resp.usage:
+        usage["prompt"] += resp.usage.prompt_tokens or 0
+        usage["completion"] += resp.usage.completion_tokens or 0
     return (resp.choices[0].message.content or "").strip()
 
 
@@ -94,6 +132,7 @@ def summarize_dataset(dataset_id: str, question: str, run_id: str) -> str:
     tag = f"DATASET {n}/{len(PINNED)}" if n else "DATASET ?"
     title = PINNED_TITLES.get(dataset_id, dataset_id)
     log(f"{tag} START: {title} (run {run_id})")
+    t0, usage = time.monotonic(), {"prompt": 0, "completion": 0}
 
     armed = n and _kill_on_dataset == n
     if armed:
@@ -116,11 +155,12 @@ def summarize_dataset(dataset_id: str, question: str, run_id: str) -> str:
         "In 3 to 5 sentences, say what this dataset shows that is relevant to the question. "
         "Use specific numbers and dates from the facts. Do not invent numbers. If the data "
         "covers a limited scope (for example only highway corridors, or only through a "
-        "certain year), say so.")
+        "certain year), say so.", usage)
     # Graph write at the END of the step, MERGE only (see graph.py): if this step is
     # interrupted and re-run, the second write lands on the same nodes. No duplicates.
     graph.record_dataset(run_id, dataset_id, meta["title"], meta["publisher"], n, summary)
     log(f"{tag} COMPLETE: {title} (saved to graph)")
+    log_metrics(f"dataset-{n}", time.monotonic() - t0, usage["prompt"], usage["completion"])
     return (f"[{dataset_id}] {meta['title']} ({meta['publisher']}; {meta['kind']}; "
             f"{meta['url']})\n{summary}")
 
@@ -130,6 +170,7 @@ def write_brief(question: str, summaries: str) -> str:
     """Write the final brief from all dataset summaries. Call once, last, passing every
     summary returned by summarize_dataset (including its [dataset-id] header line)."""
     log("WRITE BRIEF START")
+    t0, usage = time.monotonic(), {"prompt": 0, "completion": 0}
     body = llm(
         f"Today is {date.today():%B %d, %Y}. Every figure below is actual data, not a projection.\n"
         f"Write a short evidence-based brief answering this question:\n{question}\n\n"
@@ -137,10 +178,11 @@ def write_brief(question: str, summaries: str) -> str:
         "Format: a one-paragraph answer, then 4 to 6 bullet points with specific numbers, each "
         "ending with the dataset title in parentheses. Note any limits of the data. "
         "Never combine a total from one category with a count from another. "
-        "Do not add a sources list.", max_tokens=900)
+        "Do not add a sources list.", usage, max_tokens=900)
     sources = [f"- {title}: https://data.ca.gov/dataset/{ds_id}"
                for ds_id, title in PINNED if ds_id in summaries]
     log(f"WRITE BRIEF COMPLETE ({len(sources)} sources)")
+    log_metrics("write-brief", time.monotonic() - t0, usage["prompt"], usage["completion"])
     return body + "\n\nSources (data.ca.gov):\n" + "\n".join(sources)
 
 
