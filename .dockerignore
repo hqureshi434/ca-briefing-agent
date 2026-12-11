@@ -1,0 +1,11 @@
+.env
+.env.*
+.venv/
+.git/
+.nasiko/
+.idea/
+briefing.relate/
+setup-logs/
+__pycache__/
+*.pyc
+resources/llm-provider.yaml
