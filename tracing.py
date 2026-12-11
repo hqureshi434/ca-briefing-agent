@@ -36,10 +36,13 @@ def setup() -> bool:
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
     trace.set_tracer_provider(provider)
 
-    from opentelemetry.instrumentation.crewai import CrewAIInstrumentor
-    from opentelemetry.instrumentation.openai import OpenAIInstrumentor
-    CrewAIInstrumentor().instrument()
-    OpenAIInstrumentor().instrument()
+    # Instrumentation is best effort: a tracing problem must never stop the agent.
+    for mod, cls in (("opentelemetry.instrumentation.crewai", "CrewAIInstrumentor"),
+                     ("opentelemetry.instrumentation.openai", "OpenAIInstrumentor")):
+        try:
+            getattr(__import__(mod, fromlist=[cls]), cls)().instrument()
+        except Exception as e:  # noqa: BLE001
+            print(f">>> Tracing: {cls} not enabled ({type(e).__name__}: {e})", flush=True)
 
     headers_set = bool(os.environ.get("OTEL_EXPORTER_OTLP_HEADERS"))
     print(f">>> Tracing ON: OTLP ({protocol}), auth headers {'set' if headers_set else 'not set'}; "
