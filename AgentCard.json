@@ -1,0 +1,23 @@
+{
+  "name": "ca-briefing-nasiko",
+  "description": "CA Open Data Briefing Agent: answers a question about California with a short brief sourced from six data.ca.gov datasets. Each dataset is a durable Diagrid workflow step, so a crash resumes without redoing finished datasets.",
+  "version": "1.0.0",
+  "url": "http://localhost:8000/jsonrpc",
+  "protocolVersion": "1.0",
+  "preferredTransport": "JSONRPC",
+  "supportedInterfaces": [
+    { "url": "http://localhost:8000/jsonrpc", "protocolBinding": "JSONRPC", "protocolVersion": "1.0" }
+  ],
+  "capabilities": { "streaming": false, "pushNotifications": false },
+  "defaultInputModes": ["text/plain"],
+  "defaultOutputModes": ["text/plain"],
+  "skills": [
+    {
+      "id": "ca-open-data-brief",
+      "name": "California open data brief",
+      "description": "Reads six data.ca.gov datasets on EV adoption and fast charging and writes a sourced brief. Message text options: id=<run id>, kill_on_dataset=<1-6> (crash demo), question=<text>. Re-send the same id to attach to a run.",
+      "tags": ["california", "open-data", "durable", "diagrid"],
+      "examples": ["id=nasiko-ev-1", "id=nasiko-ev-2 kill_on_dataset=4"]
+    }
+  ]
+}

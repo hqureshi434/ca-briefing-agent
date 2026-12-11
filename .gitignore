@@ -16,3 +16,4 @@ __pycache__/
 # Editors / OS
 .idea/
 .DS_Store
+.nasiko/

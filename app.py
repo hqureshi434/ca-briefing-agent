@@ -9,6 +9,7 @@ the interrupted one runs again. One summarize_dataset call per dataset is the un
 """
 import asyncio
 import json
+import pathlib
 import re
 import os
 import threading
@@ -20,16 +21,21 @@ from typing import Optional
 # Tracing must be set up BEFORE crewai is imported: crewai's own telemetry sets a global
 # TracerProvider on import, and the first provider set wins. No-op unless
 # OTEL_EXPORTER_OTLP_ENDPOINT is set.
-import tracing
+import runtime_env  # noqa: F401  (first: writable HOME on read-only hosts)
+import tracing  # noqa: E402
 
 TRACING_ON = tracing.setup()
+
+import router_trace  # noqa: E402
+
+router_trace.install()  # no-op unless OPENAI_BASE_URL is set
 
 import litellm  # noqa: E402
 import uvicorn  # noqa: E402
 from crewai import Agent, Task  # noqa: E402
 from crewai.tools import tool  # noqa: E402
 from dapr.ext.workflow import DaprWorkflowClient  # noqa: E402
-from fastapi import FastAPI  # noqa: E402
+from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 from litellm import completion  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
@@ -39,7 +45,13 @@ from diagrid.agent.crewai import DaprWorkflowAgentRunner  # noqa: E402
 import data_ca  # noqa: E402
 import graph  # noqa: E402
 
-MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+# BRIEFING_MODEL wins over OPENAI_MODEL: some hosts inject their own OPENAI_MODEL.
+MODEL = os.environ.get("BRIEFING_MODEL") or os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+MAX_TOKENS_SCALE = max(1, int(os.environ.get("MAX_TOKENS_SCALE", "1")))
+# Behind an OpenAI-compatible router (OPENAI_BASE_URL set, e.g. on Nasiko), send every model
+# through litellm's OpenAI provider: a bare "gemini-..." name would otherwise go to Google.
+if os.environ.get("OPENAI_BASE_URL") and "/" not in MODEL:
+    MODEL = f"openai/{MODEL}"
 SUMMARY_DELAY_SECONDS = float(os.environ.get("SUMMARY_DELAY_SECONDS", "0"))
 CRASH_WAIT_SECONDS = int(os.environ.get("CRASH_WAIT_SECONDS", "600"))
 
@@ -146,8 +158,22 @@ litellm.success_callback = [*litellm.success_callback, _agent_turn_metrics]
 
 def llm(prompt: str, usage: dict, max_tokens: int = 400) -> str:
     """One LLM call from inside a tool; adds its token counts to `usage`."""
-    resp = completion(model=MODEL, messages=[{"role": "user", "content": prompt}],
-                      max_tokens=max_tokens, temperature=0.2, metadata={"source": "tool"})
+    # Reasoning models (e.g. a router's default) spend tokens thinking before they answer:
+    # MAX_TOKENS_SCALE raises every cap so the answer isn't cut to nothing.
+    # A router that requires a live flow may not recognise a just-arrived request's trace for
+    # a moment (seen right after a resume). The CrewAI runner turns a tool exception into an
+    # error message for the agent instead of a retry, so retry that error here.
+    for attempt in range(6):
+        try:
+            resp = completion(model=MODEL, messages=[{"role": "user", "content": prompt}],
+                              max_tokens=max_tokens * MAX_TOKENS_SCALE, temperature=0.2,
+                              metadata={"source": "tool"})
+            break
+        except Exception as e:  # noqa: BLE001
+            if "live flow" not in str(e) or attempt == 5:
+                raise
+            log(f"LLM router: flow not live yet, retrying in 3 s (attempt {attempt + 1}/5)")
+            time.sleep(3)
     if resp.usage:
         usage["prompt"] += resp.usage.prompt_tokens or 0
         usage["completion"] += resp.usage.completion_tokens or 0
@@ -332,6 +358,9 @@ async def lifespan(app: FastAPI):
     runner.start()
     await asyncio.sleep(1)
     print(f"Runner started (model {MODEL}), ready to accept requests", flush=True)
+    names = sorted(k for k in os.environ
+                   if re.match(r"(OPENAI|LITELLM|NASIKO|DAPR|OTEL|LLM)", k, re.I))
+    print(f"Env vars present (names only): {', '.join(names) or 'none'}", flush=True)
     yield
     runner.shutdown()
 
@@ -361,9 +390,16 @@ def respond(instance_id, result=None, message=None, status_code: int = 200):
 # it finishes. Returns 200 with the brief, or 202 if the wait budget elapses first.
 @app.post("/crash/run")
 async def crash_run(req: RunRequest):
-    global _kill_on_dataset
     if not req.id or not req.id.strip():
         return respond(req.id, message="id is required", status_code=400)
+    code, result, message = await run_or_attach(req, CRASH_WAIT_SECONDS)
+    return respond(req.id, result=result, message=message, status_code=code)
+
+
+async def run_or_attach(req: RunRequest, wait_seconds: int):
+    """Start a run under req.id, or attach if that ID already exists, then wait for it.
+    Returns (status_code, brief, message): 200 done, 202 still running, 500 failed."""
+    global _kill_on_dataset
     try:
         existing = await asyncio.to_thread(workflow_client.get_workflow_state, req.id)
         if existing is None:
@@ -386,24 +422,84 @@ async def crash_run(req: RunRequest):
             log(f"Attaching to the existing run {req.id} instead of starting a second one")
 
         state = await asyncio.to_thread(workflow_client.wait_for_workflow_completion, req.id,
-                                        timeout_in_seconds=CRASH_WAIT_SECONDS)
+                                        timeout_in_seconds=wait_seconds)
     except TimeoutError:
-        return respond(req.id, message=f"still running as {req.id}; re-send POST /crash/run "
-                                       "with the same id to attach", status_code=202)
+        return 202, None, f"still running as {req.id}; re-send with the same id to attach"
     except Exception as e:
         log(f"Error in run {req.id}: {e}")
-        return respond(req.id, message=str(e), status_code=500)
+        return 500, None, str(e)
 
     status_str = str(state.runtime_status) if state else ""
     if "COMPLETED" not in status_str:
-        return respond(req.id, message=f"run {req.id} ended as {status_str}", status_code=500)
+        return 500, None, f"run {req.id} ended as {status_str}"
     payload = json.loads(state.serialized_output)
     if payload.get("status") != "completed" or payload.get("error"):
         reason = payload.get("error") or payload.get("status")
         log(f"Run {req.id} failed: {reason}")
-        return respond(req.id, message=f"run {req.id} failed: {reason}", status_code=500)
+        return 500, None, f"run {req.id} failed: {reason}"
     log(f"Run {req.id} finished")
-    return respond(req.id, result=payload.get("final_response"))
+    return 200, payload.get("final_response"), None
+
+
+# ── A2A (for Nasiko) ────────────────────────────────────────────────────────
+# JSON-RPC 2.0 "message/send" on POST / and POST /jsonrpc, and the agent card at
+# /.well-known/agent-card.json. The message text may carry the same options as /crash/run:
+#   "id=nasiko-ev-1 kill_on_dataset=4"            (question defaults to the demo question)
+#   "id=nasiko-ev-1 question=How many EV chargers..."
+# Without id=, the A2A contextId (else messageId) is the run ID. Re-sending the same id
+# attaches to the existing run, exactly like /crash/run.
+A2A_WAIT_SECONDS = int(os.environ.get("A2A_WAIT_SECONDS", "240"))
+_CARD = pathlib.Path(__file__).with_name("AgentCard.json")
+
+
+def _parse_a2a_text(text: str, fallback_id: str) -> RunRequest:
+    opts = dict(re.findall(r"\b(id|kill_on_dataset)=(\S+)", text))
+    q = re.search(r"\bquestion=(.+)", text, re.S)
+    # Only an explicit question= replaces the demo question: hosts may prepend their own text
+    # (Nasiko adds a "Current date and time: ..." preamble to the message).
+    question = q.group(1).strip() if q else DEMO_QUESTION
+    kill = opts.get("kill_on_dataset")
+    return RunRequest(id=opts.get("id") or fallback_id,
+                      question=question or DEMO_QUESTION,
+                      kill_on_dataset=int(kill) if kill and kill.isdigit() else None)
+
+
+def _a2a_task(rpc_id, run_id, context_id, state, text):
+    return {"jsonrpc": "2.0", "id": rpc_id, "result": {
+        "kind": "task", "id": run_id, "contextId": context_id,
+        "status": {"state": state, "message": {
+            "kind": "message", "role": "agent", "messageId": f"{run_id}-{state}",
+            "parts": [{"kind": "text", "text": text}]}},
+        "artifacts": ([{"artifactId": f"{run_id}-brief", "name": "brief",
+                        "parts": [{"kind": "text", "text": text}]}] if state == "completed" else []),
+    }}
+
+
+@app.get("/.well-known/agent-card.json")
+@app.get("/.well-known/agent.json")
+async def agent_card():
+    return JSONResponse(json.loads(_CARD.read_text()))
+
+
+@app.post("/")
+@app.post("/jsonrpc")
+async def a2a(request: Request):
+    body = await request.json()
+    rpc_id, method = body.get("id"), body.get("method")
+    router_trace.set_traceparent(request.headers.get("traceparent"))
+    if method != "message/send":
+        return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "error": {
+            "code": -32601, "message": f"method not supported: {method}; use message/send"}})
+    msg = (body.get("params") or {}).get("message") or {}
+    text = " ".join(p.get("text", "") for p in msg.get("parts", []) if isinstance(p, dict)).strip()
+    context_id = msg.get("contextId") or msg.get("messageId") or f"a2a-{int(time.time())}"
+    req = _parse_a2a_text(text, fallback_id=context_id)
+    log(f"A2A message/send: run {req.id} (traceparent "
+        f"{'present' if request.headers.get('traceparent') else 'absent'})" + (f", kill_on_dataset {req.kill_on_dataset}"
+                                             if req.kill_on_dataset else ""))
+    code, result, message = await run_or_attach(req, A2A_WAIT_SECONDS)
+    state = {200: "completed", 202: "working"}.get(code, "failed")
+    return JSONResponse(_a2a_task(rpc_id, req.id, context_id, state, result or message or ""))
 
 
 # GET /graph/{run_id}: the datasets this run reviewed, read from the Relate graph with
