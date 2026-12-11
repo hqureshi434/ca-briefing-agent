@@ -1,0 +1,18 @@
+# Secrets: never commit
+.env
+.env.*
+!.env.example
+resources/llm-provider.yaml
+
+# Local data
+briefing.relate/
+setup-logs/
+
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+
+# Editors / OS
+.idea/
+.DS_Store

@@ -1,0 +1,10 @@
+version: 1
+common:
+  appLogDestination: console
+apps:
+  - appID: ca-briefing-agent
+    appDirPath: ./
+    command: ["python", "app.py"]
+    appPort: 8001
+    env:
+      APP_PORT: "8001"

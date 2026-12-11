@@ -1,0 +1,266 @@
+"""CA Open Data Briefing Agent: a durable CrewAI agent on Diagrid.
+
+Started from Diagrid's CrewAI quickstart (diagridio/catalyst-quickstarts, agents/crewai,
+commit 2db163b, crash_test.py). The attach-on-resend and self-kill patterns come from there.
+
+Each tool call below runs as a Dapr workflow activity through DaprWorkflowAgentRunner, so
+Diagrid records its result. After a crash, finished calls are replayed from history and only
+the interrupted one runs again. One summarize_dataset call per dataset is the unit of progress.
+"""
+import asyncio
+import json
+import os
+import threading
+import time
+from contextlib import asynccontextmanager
+from typing import Optional
+
+import uvicorn
+from datetime import date
+from crewai import Agent, Task
+from crewai.tools import tool
+from dapr.ext.workflow import DaprWorkflowClient
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from litellm import completion
+from pydantic import BaseModel
+
+from diagrid.agent.crewai import DaprWorkflowAgentRunner
+
+import data_ca
+import graph
+
+MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+SUMMARY_DELAY_SECONDS = float(os.environ.get("SUMMARY_DELAY_SECONDS", "0"))
+CRASH_WAIT_SECONDS = int(os.environ.get("CRASH_WAIT_SECONDS", "600"))
+
+DEMO_QUESTION = ("How fast is electric vehicle adoption growing in California, and how is the "
+                 "state building out fast charging along its highways?")
+
+# Pinned for the demo so every run reads the same six datasets in the same order.
+PINNED = [
+    ("vehicle-fuel-type-count-by-zip-code", "Vehicle Fuel Type Count by Zip Code"),
+    ("awarded-nevi-1-3-stations-july-14-2026", "Awarded NEVI 1-3 Stations (July 14 2026)"),
+    ("afdc-ev-charging-stations-within-one-mile-of-an-afc-april-10-2026",
+     "AFDC EV Charging Stations within one mile of an AFC (April 10 2026)"),
+    ("vehicle-fuel-economy", "Vehicle Fuel Economy"),
+    ("clean-transportation-program", "Clean Transportation Program"),
+    ("evse-deployment-and-grid-evaluation-edge", "EVSE Deployment and Grid Evaluation (EDGE)"),
+]
+PINNED_TITLES = dict(PINNED)
+
+
+def log(msg: str) -> None:
+    print(f">>> {msg}", flush=True)
+
+
+def llm(prompt: str, max_tokens: int = 400) -> str:
+    resp = completion(model=MODEL, messages=[{"role": "user", "content": prompt}],
+                      max_tokens=max_tokens, temperature=0.2)
+    return (resp.choices[0].message.content or "").strip()
+
+
+# ── Crash trigger ────────────────────────────────────────────────────────
+# Dataset number at which this process should kill itself, or None. Set by the request that
+# schedules a run, then read AND cleared by summarize_dataset when that dataset starts, so one
+# request arms exactly one crash. The restarted process starts at None again, which is what
+# stops the resumed dataset from crashing a second time.
+_kill_on_dataset: Optional[int] = None
+
+
+def _crash_now(n: int) -> None:
+    log(f"crash: killing this process partway through dataset {n}/{len(PINNED)}, "
+        "as asked by kill_on_dataset. It resumes on restart.")
+    os._exit(1)  # same hard exit as /crash/kill: no cleanup, like a real crash
+
+
+# ── Tools (each call becomes a durable, checkpointed activity) ──────────
+@tool("find_datasets")
+def find_datasets(question: str) -> str:
+    """Find the data.ca.gov datasets to review for the question. Call this first, once."""
+    log(f"FIND DATASETS: {len(PINNED)} pinned datasets for: {question[:100]}")
+    lines = [f"{i}. {ds_id} ({title})" for i, (ds_id, title) in enumerate(PINNED, 1)]
+    return ("Review these datasets in this order, calling summarize_dataset once for each id:\n"
+            + "\n".join(lines))
+
+
+@tool("summarize_dataset")
+def summarize_dataset(dataset_id: str, question: str, run_id: str) -> str:
+    """Read one data.ca.gov dataset (by id) and summarize what it says about the question.
+    Call once per dataset id from find_datasets, in order. Pass the run id from the task."""
+    global _kill_on_dataset
+    ids = [d for d, _ in PINNED]
+    n = ids.index(dataset_id) + 1 if dataset_id in ids else 0
+    tag = f"DATASET {n}/{len(PINNED)}" if n else "DATASET ?"
+    title = PINNED_TITLES.get(dataset_id, dataset_id)
+    log(f"{tag} START: {title} (run {run_id})")
+
+    armed = n and _kill_on_dataset == n
+    if armed:
+        _kill_on_dataset = None
+
+    # Read-only fetch: metadata, then SQL totals or the CSV, or metadata only.
+    meta = data_ca.profile_dataset(dataset_id)
+    log(f"{tag} fetched ({meta['kind']}), summarizing with {MODEL}")
+    if SUMMARY_DELAY_SECONDS:
+        time.sleep(SUMMARY_DELAY_SECONDS)
+    if armed:
+        _crash_now(n)  # partway through: data fetched, summary not written yet
+
+    summary = llm(
+        f"Today is {date.today():%B %d, %Y}. All dates in the facts are in the past and "
+        "all counts are actual records, not projections.\n"
+        "You are briefing a reader on this question about California:\n"
+        f"{question}\n\nHere are facts from one public dataset on data.ca.gov:\n"
+        f"{meta['facts']}\n\n"
+        "In 3 to 5 sentences, say what this dataset shows that is relevant to the question. "
+        "Use specific numbers and dates from the facts. Do not invent numbers. If the data "
+        "covers a limited scope (for example only highway corridors, or only through a "
+        "certain year), say so.")
+    # Graph write at the END of the step, MERGE only (see graph.py): if this step is
+    # interrupted and re-run, the second write lands on the same nodes. No duplicates.
+    graph.record_dataset(run_id, dataset_id, meta["title"], meta["publisher"], n, summary)
+    log(f"{tag} COMPLETE: {title} (saved to graph)")
+    return (f"[{dataset_id}] {meta['title']} ({meta['publisher']}; {meta['kind']}; "
+            f"{meta['url']})\n{summary}")
+
+
+@tool("write_brief", result_as_answer=True)
+def write_brief(question: str, summaries: str) -> str:
+    """Write the final brief from all dataset summaries. Call once, last, passing every
+    summary returned by summarize_dataset (including its [dataset-id] header line)."""
+    log("WRITE BRIEF START")
+    body = llm(
+        f"Today is {date.today():%B %d, %Y}. Every figure below is actual data, not a projection.\n"
+        f"Write a short evidence-based brief answering this question:\n{question}\n\n"
+        f"Use only these dataset summaries:\n{summaries}\n\n"
+        "Format: a one-paragraph answer, then 4 to 6 bullet points with specific numbers, each "
+        "ending with the dataset title in parentheses. Note any limits of the data. "
+        "Never combine a total from one category with a count from another. "
+        "Do not add a sources list.", max_tokens=900)
+    sources = [f"- {title}: https://data.ca.gov/dataset/{ds_id}"
+               for ds_id, title in PINNED if ds_id in summaries]
+    log(f"WRITE BRIEF COMPLETE ({len(sources)} sources)")
+    return body + "\n\nSources (data.ca.gov):\n" + "\n".join(sources)
+
+
+# ── Agent ────────────────────────────────────────────────────────────────
+agent = Agent(
+    role="California Open Data Analyst",
+    goal="Answer a question about California with a short brief sourced from data.ca.gov",
+    backstory="""You follow a fixed procedure and never skip, repeat, or reorder steps:
+    1. Call find_datasets once with the question.
+    2. Call summarize_dataset once for EACH dataset id it returns, in the order given,
+       passing the dataset id, the question, and the run id from the task exactly as
+       written. One dataset per call.
+    3. Call write_brief once with the question and ALL the summaries, copied in full.""",
+    tools=[find_datasets, summarize_dataset, write_brief],
+    llm=MODEL,
+    verbose=True,
+)
+
+runner = DaprWorkflowAgentRunner(name="ca-briefing-agent", agent=agent, max_iterations=20)
+
+# Waits on a run by its instance ID, which lets a re-sent request attach to the run started
+# before a crash instead of starting a second one (as in the starter's crash_test.py).
+workflow_client = DaprWorkflowClient()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    runner.start()
+    await asyncio.sleep(1)
+    print(f"Runner started (model {MODEL}), ready to accept requests", flush=True)
+    yield
+    runner.shutdown()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/")
+async def read_root():
+    return {"message": "Health check passed. Everything is running smoothly!"}
+
+
+class RunRequest(BaseModel):
+    id: Optional[str] = None
+    question: str = DEMO_QUESTION
+    # Optional: the process kills itself partway through this dataset number (1 to 6).
+    kill_on_dataset: Optional[int] = None
+
+
+def respond(instance_id, result=None, message=None, status_code: int = 200):
+    return JSONResponse(status_code=status_code,
+                        content={"id": instance_id, "result": result, "message": message})
+
+
+# POST /crash/run  {"id": "brief-ev-1", "question": "...", "kill_on_dataset": 4}
+# Starts a run under the given ID, or attaches if that ID already exists, then blocks until
+# it finishes. Returns 200 with the brief, or 202 if the wait budget elapses first.
+@app.post("/crash/run")
+async def crash_run(req: RunRequest):
+    global _kill_on_dataset
+    if not req.id or not req.id.strip():
+        return respond(req.id, message="id is required", status_code=400)
+    try:
+        existing = await asyncio.to_thread(workflow_client.get_workflow_state, req.id)
+        if existing is None:
+            log(f"Starting run {req.id}"
+                + (f" (will crash partway through dataset {req.kill_on_dataset})"
+                   if req.kill_on_dataset else ""))
+            task = Task(
+                description=f"Run id: {req.id}\nQuestion: {req.question}",
+                expected_output="A short brief answering the question, with sources.",
+                agent=agent,
+            )
+            stream = runner.run_async(task=task, session_id=req.id, workflow_id=req.id)
+            await anext(stream)
+            await stream.aclose()
+            # Recorded only on the branch that scheduled a run, so an attach can't arm a crash.
+            _kill_on_dataset = (req.kill_on_dataset
+                                if req.kill_on_dataset and 1 <= req.kill_on_dataset <= len(PINNED)
+                                else None)
+        else:
+            log(f"Attaching to the existing run {req.id} instead of starting a second one")
+
+        state = await asyncio.to_thread(workflow_client.wait_for_workflow_completion, req.id,
+                                        timeout_in_seconds=CRASH_WAIT_SECONDS)
+    except TimeoutError:
+        return respond(req.id, message=f"still running as {req.id}; re-send POST /crash/run "
+                                       "with the same id to attach", status_code=202)
+    except Exception as e:
+        log(f"Error in run {req.id}: {e}")
+        return respond(req.id, message=str(e), status_code=500)
+
+    status_str = str(state.runtime_status) if state else ""
+    if "COMPLETED" not in status_str:
+        return respond(req.id, message=f"run {req.id} ended as {status_str}", status_code=500)
+    payload = json.loads(state.serialized_output)
+    if payload.get("status") != "completed" or payload.get("error"):
+        reason = payload.get("error") or payload.get("status")
+        log(f"Run {req.id} failed: {reason}")
+        return respond(req.id, message=f"run {req.id} failed: {reason}", status_code=500)
+    log(f"Run {req.id} finished")
+    return respond(req.id, result=payload.get("final_response"))
+
+
+# GET /graph/{run_id}: the datasets this run reviewed, read from the Relate graph with
+# Cypher. After a crash and restart, this shows what progress was kept.
+@app.get("/graph/{run_id}")
+async def graph_for_run(run_id: str):
+    rows = await asyncio.to_thread(graph.reviewed, run_id)
+    return {"run_id": run_id, "datasets_reviewed": len(rows), "datasets": rows,
+            "cypher": graph.REVIEWED.strip()}
+
+
+# Manual kill switch, a backup for the live demo. Demo scaffolding: unauthenticated, never
+# ship this in a real service.
+@app.post("/crash/kill")
+async def crash_kill():
+    log("/crash/kill: killing this process to simulate a worker crash")
+    os._exit(1)
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("APP_PORT", "8001")))
