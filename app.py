@@ -45,7 +45,8 @@ from diagrid.agent.crewai import DaprWorkflowAgentRunner  # noqa: E402
 import data_ca  # noqa: E402
 import graph  # noqa: E402
 
-MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+# BRIEFING_MODEL wins over OPENAI_MODEL: some hosts inject their own OPENAI_MODEL.
+MODEL = os.environ.get("BRIEFING_MODEL") or os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 MAX_TOKENS_SCALE = max(1, int(os.environ.get("MAX_TOKENS_SCALE", "1")))
 # Behind an OpenAI-compatible router (OPENAI_BASE_URL set, e.g. on Nasiko), send every model
 # through litellm's OpenAI provider: a bare "gemini-..." name would otherwise go to Google.
