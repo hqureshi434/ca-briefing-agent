@@ -116,12 +116,20 @@ tab lists the run's recorded activities from before and after the crash.
 
 ## What a crash costs
 
-**Measured** on one full run (`brief-ev-4`, Dec 11, 2026, `gpt-4o-mini`, no crash). Every LLM step
-logs a `METRICS` line with wall-clock seconds and the prompt and completion token counts from the
-API response. Dollar figures are **estimates**: measured tokens × OpenAI's list price for
-gpt-4o-mini, $0.15 per 1M input tokens and $0.60 per 1M output tokens
-([source](https://developers.openai.com/api/docs/models/gpt-4o-mini)). Agent planning turns
-(made inside Diagrid's runner) are measured too, through a litellm callback.
+**The cost of a crash is mostly time and reliability, not dollars.** Without durability, a crash
+throws away every finished step: the run starts over, the person waits again, and a long run that
+keeps hitting timeouts or rate limits may never finish at all. With Diagrid, finished steps are
+replayed from recorded history, so the repeated work is zero and only the interrupted step runs
+again. The longer the run, the more this matters.
+
+### Measured: the 6-dataset demo brief
+
+One full run (`brief-ev-4`, Dec 11, 2026, `gpt-4o-mini`, no crash). Every LLM step logs a `METRICS`
+line with wall-clock seconds and the prompt and completion token counts from the API response. The
+agent's own planning turns, which happen inside Diagrid's runner, are measured through a litellm
+callback. Dollar figures are **estimates**: measured tokens × OpenAI's list price for gpt-4o-mini,
+$0.15 per 1M input tokens and $0.60 per 1M output tokens
+([source](https://developers.openai.com/api/docs/models/gpt-4o-mini)).
 
 | Step | Seconds | Input tokens | Output tokens | Est. cost (USD) |
 | --- | ---: | ---: | ---: | ---: |
@@ -137,29 +145,39 @@ gpt-4o-mini, $0.15 per 1M input tokens and $0.60 per 1M output tokens
 | `write_brief` | 6.51 | 1,290 | 454 | 0.000466 |
 | **Full run (LLM steps)** | **59.34** | **9,845** | **2,952** | **0.003247** |
 
-The whole request took 66 seconds end to end (measured), including data fetching and workflow overhead
-outside the LLM steps.
+The whole request took 66 seconds end to end (measured), including data fetching and workflow
+overhead outside the LLM steps.
 
-**A crash on dataset 5.** Without durability, the run starts over, so everything finished before
-dataset 5 is done again: agent turns 1 and 2 plus datasets 1 to 4. **That is 29.67 seconds, 5,125
-tokens, and about $0.0012 (estimate) of repeated work.** With Diagrid, that repeated work is zero:
-finished steps are replayed from recorded history. In both cases the interrupted step itself
-(dataset 5) runs again from its start.
+**A crash on dataset 5 (measured numbers).** Without durability, everything finished before
+dataset 5 runs again: agent turns 1 and 2 plus datasets 1 to 4. **That is 29.67 seconds, 5,125
+tokens, and about $0.0012 (estimated) of repeated work.** With Diagrid it is zero. In both cases the
+interrupted step itself (dataset 5) runs again from its start.
 
-**Scaled up (scenario, not measured).** An analyst runs 50 briefs a day, and 5% crash, so about
-2.5 crashes a day. Assuming each crash lands on dataset 5 (the crash rate and position are
-assumptions; the per-crash numbers are the measured ones above):
+### Estimated: a 100-dataset statewide brief
 
-| Per day, without durability | Value |
-| --- | ---: |
-| Repeated work time | 2.5 × 29.67 s ≈ **74 seconds** |
-| Repeated tokens | 2.5 × 5,125 ≈ **12,800 tokens** |
-| Repeated model cost (estimate) | 2.5 × $0.0012 ≈ **$0.003** |
+**These are estimates, not measurements.** They scale the measured per-dataset average from the
+run above (6 dataset steps: 34.38 s, 5,561 tokens, $0.001214 in total, so **5.73 s, 927 tokens, and
+$0.000202 per dataset**) linearly to 100 datasets. They count dataset steps only; agent planning
+turns and the final brief would add more.
 
-**Honest reading.** With a model as cheap as gpt-4o-mini, the dollars are negligible. The real cost of a
-crash is time: about 30 seconds of repeated work, plus a person rerunning the job. Repeated work grows
-with the number of datasets, the size of the prompts, and the model's price, while with Diagrid it stays
-at zero.
+| Scenario (estimated) | Time | Tokens | Model cost |
+| --- | ---: | ---: | ---: |
+| All 100 dataset steps | ~573 s (9.6 min) | ~92,700 | ~$0.020 |
+| Crash on dataset 50, no durability: redo datasets 1 to 49 | ~281 s (4.7 min) | ~45,400 | ~$0.010 |
+| Crash on dataset 100, no durability: redo datasets 1 to 99 | ~567 s (9.5 min) | ~91,800 | ~$0.020 |
+| Same crashes with Diagrid | 0 s repeated | 0 repeated | $0 repeated |
+
+**Larger models cost proportionally more.** The token counts stay the same for a given brief, so the
+dollar figures scale with the model's price per token: a model priced 10× higher per token makes
+every dollar figure above 10× higher. Time grows too, since larger models are usually slower per
+token.
+
+### Scenario: an analyst's day
+
+An analyst runs 50 briefs a day and 5% crash, so about 2.5 crashes a day. Assuming each crash lands
+on dataset 5 (the crash rate and position are assumptions; the per-crash numbers are the measured
+ones above), the repeated work without durability is 2.5 × 29.67 s ≈ **74 seconds**, 2.5 × 5,125 ≈
+**12,800 tokens**, and 2.5 × $0.0012 ≈ **$0.003** (estimated) a day. With Diagrid it is zero.
 
 ## Configuration
 
@@ -188,8 +206,25 @@ API shutdown on Jan 14, 2027; its replacement is `gpt-6-luna`. If you run this a
   HTTP 202 "still generating" response or an empty reply.
 - If a dataset can't be read, the agent summarizes it from metadata only and says so.
 - The charging datasets cover highway corridors and funded stations, not every public charger.
-- Known limit: the run ID reaches `summarize_dataset` as a tool argument passed by the LLM (the
-  runner does not expose the workflow ID to tools). The tool logs the run ID it received.
+
+## Known limits
+
+- **No human-approval pause yet.** The CrewAI runner in `diagrid` 0.5.0 cannot wait for an external
+  event: its workflow only loops over LLM calls and tool calls, and tools run as activities, which
+  cannot wait for workflow events (only workflow code can). Waiting inside a tool would not survive
+  a restart. The SDK does have the pieces: Dapr's `wait_for_external_event` and
+  `raise_workflow_event`, which Diagrid's HolmesGPT runner already uses for durable approvals.
+- **Future work: approval through a parent workflow.** A small Dapr workflow wraps the agent:
+  1. call `find_datasets` as an activity;
+  2. `yield ctx.wait_for_external_event("approve")`, raised by `POST /approve/{run_id}` through
+     `DaprWorkflowClient.raise_workflow_event`;
+  3. start the CrewAI agent's workflow as a child workflow with the approved dataset list.
+
+  Because both the wait and the child workflow are recorded in workflow history, a run killed
+  while waiting would resume waiting after a restart. Not built or tested yet.
+- **The run ID is passed by the LLM.** The runner does not expose the workflow ID to tools, so the
+  run ID reaches `summarize_dataset` as a tool argument the LLM copies from the task. The tool logs
+  the run ID it received, so a mismatch would be visible.
 
 ## Credits
 

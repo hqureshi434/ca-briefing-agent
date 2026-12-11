@@ -13,7 +13,9 @@ block that is small enough to hand to the LLM:
 from __future__ import annotations
 
 import csv
+import html
 import io
+import re
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -167,10 +169,48 @@ def _csv_profile(text: str) -> str:
     return "\n".join(lines)
 
 
+def _plain_text(s: str) -> str:
+    """Dataset descriptions are often HTML; send the LLM plain text only."""
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", html.unescape(s)).strip()
+
+
+def _nevi_stations(pkg: dict) -> str:
+    """Awarded NEVI 1-3 Stations: exact, complete breakdowns computed here, so the LLM only
+    restates counts and never adds them up itself (it once dropped the 1 Operational station)."""
+    url = next(r["url"] for r in pkg["resources"]
+               if (r.get("format") or "").upper() == "CSV" and r.get("url"))
+    rows = list(csv.DictReader(io.StringIO(fetch_csv(url))))
+    total = len(rows)
+
+    def breakdown(col: str, top: int | None = None) -> str:
+        c = Counter((r.get(col) or "").strip() or "(blank)" for r in rows)
+        items = c.most_common(top)
+        text = ", ".join(f"{k}: {v}" for k, v in items)
+        rest = total - sum(v for _, v in items)
+        return text + (f", all other values: {rest}" if rest else "")
+
+    status = Counter((r.get("Status") or "").strip() or "(blank)" for r in rows)
+    assert sum(status.values()) == total
+    lines = [
+        f"{total} charging stations awarded under NEVI funding rounds 1-3 (one row per station).",
+        f"Status of all {total} stations (complete; these counts add up to exactly {total}): "
+        + ", ".join(f"{k}: {v}" for k, v in status.most_common()) + ".",
+        f"Stations by NEVI solicitation (complete): {breakdown('NEVI Solicitation')}.",
+        f"Stations by Alternative Fuel Corridor (top 8): {breakdown('Alternative Fuel Corridor', 8)}.",
+        f"Stations by county (top 8): {breakdown('County', 8)}.",
+        f"Distinct awardees: {len({(r.get('Awardee') or '').strip() for r in rows})}.",
+    ]
+    return "\n".join(lines)
+
+
 SPECIAL = {
+    "awarded-nevi-1-3-stations-july-14-2026": _nevi_stations,
     "vehicle-fuel-type-count-by-zip-code": _dmv_fuel_counts,
     "vehicle-fuel-economy": _carb_fuel_economy,
 }
+
+SPECIAL_KIND = {"awarded-nevi-1-3-stations-july-14-2026": "CSV download (counts computed in code)"}
 
 
 def profile_dataset(dataset_id: str) -> dict:
@@ -181,12 +221,13 @@ def profile_dataset(dataset_id: str) -> dict:
         "publisher": (pkg.get("organization") or {}).get("title") or "unknown publisher",
         "url": f"https://data.ca.gov/dataset/{dataset_id}",
     }
-    notes = (pkg.get("notes") or "").strip().replace("\r", " ")[:800]
+    notes = _plain_text(pkg.get("notes") or "")[:800]
     header = f"Title: {meta['title']}\nPublisher: {meta['publisher']}\nDescription: {notes}\n"
 
     try:
         if dataset_id in SPECIAL:
-            kind, facts = "queryable table (SQL totals)", SPECIAL[dataset_id](pkg)
+            kind = SPECIAL_KIND.get(dataset_id, "queryable table (SQL totals)")
+            facts = SPECIAL[dataset_id](pkg)
         else:
             queryable = [r for r in pkg["resources"] if r.get("datastore_active")]
             csvs = [r for r in pkg["resources"] if (r.get("format") or "").upper() == "CSV" and r.get("url")]

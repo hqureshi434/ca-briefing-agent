@@ -50,6 +50,38 @@ PINNED = [
 ]
 PINNED_TITLES = dict(PINNED)
 
+# What each dataset measures, and what it cannot show. Passed to the summary prompt so each
+# summary covers only its own dataset's scope. Only the DMV counts can show adoption.
+SCOPE = {
+    "vehicle-fuel-type-count-by-zip-code": (
+        "Actual light-duty vehicle registrations by fuel type in yearly DMV snapshots. This is the "
+        "ONLY dataset here that can show EV adoption or its growth over time.",
+        "It does not show sales, charging, or why adoption changed."),
+    "awarded-nevi-1-3-stations-july-14-2026": (
+        "Charging stations awarded federal NEVI funding (rounds 1-3), with each station's status, "
+        "county, and highway corridor, as of July 14, 2026.",
+        "It does not show EV adoption, chargers outside the NEVI program, or change over time "
+        "(it is a single snapshot)."),
+    "afdc-ev-charging-stations-within-one-mile-of-an-afc-april-10-2026": (
+        "Existing public charging stations within one mile of a designated Alternative Fuel "
+        "Corridor (U.S. DOE AFDC data as of March 2026), with Level 2 and DC fast port counts.",
+        "It does not show EV adoption, chargers away from corridors, or growth over time "
+        "(it is a single snapshot)."),
+    "vehicle-fuel-economy": (
+        "Fuel economy and specifications of vehicle MODELS sold in the U.S. (one row per model "
+        "and model year, through model year 2019).",
+        "It cannot show EV adoption, registrations, sales, or anything after model year 2019. "
+        "A count of EV models is not a count of EVs on the road."),
+    "clean-transportation-program": (
+        "Projects funded by the California Energy Commission's Clean Transportation Program, "
+        "with funding amounts, project types, and status.",
+        "It shows public investment, not chargers in operation or EV adoption."),
+    "evse-deployment-and-grid-evaluation-edge": (
+        "A planning tool's data: electric grid headroom (utility Grid Needs Assessments, forecast "
+        "through 2025) and MODELED hourly EV charging load by traffic zone.",
+        "Its loads are modeled estimates, not measured adoption or charger counts."),
+}
+
 
 def log(msg: str) -> None:
     print(f">>> {msg}", flush=True)
@@ -140,6 +172,7 @@ def summarize_dataset(dataset_id: str, question: str, run_id: str) -> str:
 
     # Read-only fetch: metadata, then SQL totals or the CSV, or metadata only.
     meta = data_ca.profile_dataset(dataset_id)
+    scope = SCOPE.get(dataset_id, ("See the dataset description.", "Anything beyond its own records."))
     log(f"{tag} fetched ({meta['kind']}), summarizing with {MODEL}")
     if SUMMARY_DELAY_SECONDS:
         time.sleep(SUMMARY_DELAY_SECONDS)
@@ -152,10 +185,13 @@ def summarize_dataset(dataset_id: str, question: str, run_id: str) -> str:
         "You are briefing a reader on this question about California:\n"
         f"{question}\n\nHere are facts from one public dataset on data.ca.gov:\n"
         f"{meta['facts']}\n\n"
+        f"What this dataset measures: {scope[0]}\nWhat it cannot show: {scope[1]}\n\n"
         "In 3 to 5 sentences, say what this dataset shows that is relevant to the question. "
-        "Use specific numbers and dates from the facts. Do not invent numbers. If the data "
-        "covers a limited scope (for example only highway corridors, or only through a "
-        "certain year), say so.", usage)
+        "Cover only what this dataset measures. Use specific numbers and dates exactly as "
+        "given in the facts; never add, subtract, or estimate numbers, and when the facts give "
+        "a complete breakdown, list every category. Do not claim trends, growth, or causes "
+        "the data cannot show. End with one sentence on what this dataset does not cover.",
+        usage)
     # Graph write at the END of the step, MERGE only (see graph.py): if this step is
     # interrupted and re-run, the second write lands on the same nodes. No duplicates.
     graph.record_dataset(run_id, dataset_id, meta["title"], meta["publisher"], n, summary)
@@ -178,6 +214,9 @@ def write_brief(question: str, summaries: str) -> str:
         "Format: a one-paragraph answer, then 4 to 6 bullet points with specific numbers, each "
         "ending with the dataset title in parentheses. Note any limits of the data. "
         "Never combine a total from one category with a count from another. "
+        "Claims about EV adoption or its growth may come ONLY from Vehicle Fuel Type Count by "
+        "Zip Code; never attribute adoption to the other datasets. Keep each bullet to what "
+        "its own dataset measures. "
         "Do not add a sources list.", usage, max_tokens=900)
     sources = [f"- {title}: https://data.ca.gov/dataset/{ds_id}"
                for ds_id, title in PINNED if ds_id in summaries]
