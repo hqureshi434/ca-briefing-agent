@@ -238,6 +238,54 @@ API shutdown on Jan 14, 2027; its replacement is `gpt-6-luna`. If you run this a
 - If a dataset can't be read, the agent summarizes it from metadata only and says so.
 - The charging datasets cover highway corridors and funded stations, not every public charger.
 
+## Deploying to Nasiko (branch `nasiko-deploy`)
+
+The same agent also runs on [Nasiko](https://nasiko.com) as an A2A agent, with Diagrid Catalyst
+still providing durable execution. Tested on Nasiko's free cluster (CLI 0.3.0).
+
+**What it adds:** `POST /` and `POST /jsonrpc` speak A2A `message/send`; the agent card is
+served at `/.well-known/agent-card.json` (`AgentCard.json`). The message text takes the same
+options as `/crash/run`: `id=<run id>`, `kill_on_dataset=<1-6>`, `question=<text>`.
+Re-sending the same `id` attaches to the existing run.
+
+**Connecting to Catalyst without `diagrid dev run`:** the worker connects out to Catalyst
+using three env vars, set as Nasiko agent secrets (never in the image or this repo):
+`DAPR_GRPC_ENDPOINT`, `DAPR_HTTP_ENDPOINT` (the project's endpoints, from
+`diagrid project get <project> -o json`) and `DAPR_API_TOKEN` (the app ID's `status.apiToken`
+from `diagrid appid get <app-id> -o json`). Use a separate Diagrid agent for the deployment, so
+it doesn't compete with a local `diagrid dev run` for workflow steps.
+
+```bash
+nasiko secrets set DAPR_API_TOKEN "$(diagrid appid get <app-id> --project <project> -o json | jq -r .status.apiToken)" --agent <agent>
+nasiko secrets set DAPR_GRPC_ENDPOINT "$(diagrid project get <project> -o json | jq -r .status.endpoints.grpc.url)" --agent <agent>
+nasiko secrets set DAPR_HTTP_ENDPOINT "$(diagrid project get <project> -o json | jq -r .status.endpoints.http.url)" --agent <agent>
+nasiko upload <source.zip> --name <agent> -e BRIEFING_OTEL=off -e BRIEFING_MODEL=gpt-4o-mini
+```
+
+Upload a zip of tracked files only (`git archive --format=zip -o src.zip HEAD`); the default
+auto-zip includes `.venv/` and local data.
+
+**Crash test (passed, run `nasiko-ev-2`):** `nasiko chat -a <agent> "id=nasiko-ev-2 kill_on_dataset=4"`
+kills the container partway through dataset 4; Nasiko restarts it on its own (about 30 s);
+the resumed run waits for a live request; `nasiko chat -a <agent> "id=nasiko-ev-2"` attaches
+and returns the brief. Step starts for that run: datasets 1-3 once each, dataset 4 twice
+(killed, then resumed), 5 and 6 once; the brief cites all 6 datasets. Both requests appear in
+`nasiko observe sessions` (before: 23 s, 4,505 tokens; after: 39 s, 9,654 tokens).
+
+**Platform behavior the code handles:**
+- Read-only filesystem and an unwritable `HOME`: `runtime_env.py` picks a writable folder
+  (`/dev/shm` there) for `HOME` and the graph. The graph does not survive a restart (writable
+  storage needs a paid plan); Diagrid's history is the record of progress.
+- Nasiko injects `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `OPENAI_MODEL` for its LLM router; models
+  are sent as `openai/<model>`, and `BRIEFING_MODEL` overrides the injected `OPENAI_MODEL`.
+- The router accepts a model call only if it carries the `traceparent` of a live A2A request.
+  Durable steps run outside the request, and a resumed run has no request at all, so
+  `router_trace.py` forwards the latest request's `traceparent` and holds model calls until a
+  request arrives; calls rejected while a new flow becomes live are retried.
+- Nasiko prepends a date preamble to message text, so only an explicit `question=` changes the question.
+- The free router quota ran out during testing; the deployment uses the owner's own OpenAI key
+  through `nasiko llm-config` (pinned to `gpt-4o-mini`).
+
 ## Known limits
 
 - **No human-approval pause yet.** The CrewAI runner in `diagrid` 0.5.0 cannot wait for an external
