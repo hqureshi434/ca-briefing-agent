@@ -312,6 +312,10 @@ dependencies = [
     { name = "diagrid", extra = ["crewai"] },
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "opentelemetry-exporter-otlp" },
+    { name = "opentelemetry-instrumentation-crewai" },
+    { name = "opentelemetry-instrumentation-openai" },
+    { name = "opentelemetry-sdk" },
     { name = "relate-db" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -321,6 +325,10 @@ requires-dist = [
     { name = "diagrid", extras = ["crewai"], specifier = "==0.5.0" },
     { name = "fastapi", specifier = "==0.136.1" },
     { name = "httpx", specifier = ">=0.28.1" },
+    { name = "opentelemetry-exporter-otlp", specifier = ">=1.44.0" },
+    { name = "opentelemetry-instrumentation-crewai", specifier = ">=0.64.0" },
+    { name = "opentelemetry-instrumentation-openai", specifier = ">=0.64.0" },
+    { name = "opentelemetry-sdk", specifier = ">=1.44.0" },
     { name = "relate-db", specifier = ">=1.6.0" },
     { name = "uvicorn", extras = ["standard"], specifier = "==0.46.0" },
 ]
@@ -2171,6 +2179,21 @@ wheels = [
 ]
 
 [[package]]
+name = "opentelemetry-instrumentation-crewai"
+version = "0.64.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-instrumentation" },
+    { name = "opentelemetry-semantic-conventions" },
+    { name = "opentelemetry-semantic-conventions-ai" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/4e/fc/c9a0b262c7f1179274795a180b0a2452524c482bdc9f5d1375e6ceb3904c/opentelemetry_instrumentation_crewai-0.64.0.tar.gz", hash = "sha256:67a9e91c8c8df9890209c5e1b6736aad5649f59372495ce5c2e6164f09298cc0", size = 282520, upload-time = "2026-12-10T07:45:51.49Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/54/ea/9770ec4eeb38d8396ea2c57f6722c31824a876cdcf00c9ae618bb377a12e/opentelemetry_instrumentation_crewai-0.64.0-py3-none-any.whl", hash = "sha256:98aa5ccb4eacb14a9f2f730efa5ce9350fc92cd1904dab797f8e241440a64ee7", size = 9015, upload-time = "2026-12-10T07:45:16.151Z" },
+]
+
+[[package]]
 name = "opentelemetry-instrumentation-grpc"
 version = "0.65b0"
 source = { registry = "https://pypi.org/simple" }
@@ -2199,6 +2222,21 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/61/03/a529140241addd4d0acc73bafbd6f74691651b92fc0ae9b4513cf80f07fa/opentelemetry_instrumentation_httpx-0.65b0.tar.gz", hash = "sha256:4627aa9c6bb99bf4462c8b565b0ef6aeb9ffad95c6c92868be1ef7895de112ee", size = 26309, upload-time = "2026-07-16T15:26:07.973Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/9d/0f/c6144096b4914bbf44b43ba21c962e8f333ff045770b50a3e79ed8bd455f/opentelemetry_instrumentation_httpx-0.65b0-py3-none-any.whl", hash = "sha256:400f1b78afa4ee2332b5debe58e1ed1b317913d58812c952576be76660aeadb1", size = 17436, upload-time = "2026-07-16T15:25:15.772Z" },
+]
+
+[[package]]
+name = "opentelemetry-instrumentation-openai"
+version = "0.64.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-instrumentation" },
+    { name = "opentelemetry-semantic-conventions" },
+    { name = "opentelemetry-semantic-conventions-ai" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2d/0b/c8499eab46b57eaef1a6de9fcebcd06f3f70d02843f03399523ffc333c8a/opentelemetry_instrumentation_openai-0.64.0.tar.gz", hash = "sha256:4db67cb419d8654599c85d4354e2ed762b196b8291205a94bf77bae70efbcb3d", size = 7337874, upload-time = "2026-12-10T07:46:04.282Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/87/4b/76021bd8abbd72ecd55dfebb3bfc7a4ed253ea1056a1f86fd5cf674704d9/opentelemetry_instrumentation_openai-0.64.0-py3-none-any.whl", hash = "sha256:30cca67b0885f695c40ec24163b0992b3cc25bc8776e4cf631de714111ccf162", size = 48483, upload-time = "2026-12-10T07:45:29.782Z" },
 ]
 
 [[package]]
@@ -2252,6 +2290,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/8f/73/0cbdebcb4cf545fdd328da14f5137e37d0770c3f26185e478b0d15d94f50/opentelemetry_semantic_conventions-0.65b0.tar.gz", hash = "sha256:f9b2b81e9d5b64f11bc952075e7e9c7fb0aab075c7fd1c46d597f1b919852d60", size = 148774, upload-time = "2026-07-16T15:25:46.902Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a6/0e/49df70d9b81fb5cbae4bbf2a49d865b09bcbcbc4eb53f5851b1027738d78/opentelemetry_semantic_conventions-0.65b0-py3-none-any.whl", hash = "sha256:1cacde7b0ad306f84c5ef08c3dbe1bbaf20165bba6f8bff43b670e555a086bcb", size = 204645, upload-time = "2026-07-16T15:25:30.688Z" },
+]
+
+[[package]]
+name = "opentelemetry-semantic-conventions-ai"
+version = "0.5.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "opentelemetry-sdk" },
+    { name = "opentelemetry-semantic-conventions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/24/02/10aeacc37a38a3a8fa16ff67bec1ae3bf882539f6f9efb0f70acf802ca2d/opentelemetry_semantic_conventions_ai-0.5.1.tar.gz", hash = "sha256:153906200d8c1d2f8e09bd78dbef526916023de85ac3dab35912bfafb69ff04c", size = 26533, upload-time = "2026-03-26T14:20:38.73Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/55/22/41fb05f1dc5fda2c468e05a41814c20859016c85117b66c8a257cae814f6/opentelemetry_semantic_conventions_ai-0.5.1-py3-none-any.whl", hash = "sha256:25aeb22bd261543b4898a73824026d96770e5351209c7d07a0b1314762b1f6e4", size = 11250, upload-time = "2026-03-26T14:20:37.108Z" },
 ]
 
 [[package]]

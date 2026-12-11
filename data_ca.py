@@ -204,13 +204,53 @@ def _nevi_stations(pkg: dict) -> str:
     return "\n".join(lines)
 
 
+def _afdc_stations(pkg: dict) -> str:
+    """AFDC stations near Alternative Fuel Corridors. One row per STATION; the count columns
+    are PORTS. Field meanings come from the layer's ArcGIS field aliases: dc_count = "Number
+    of DCFC Ports", l2_count = "Number of Level 2 Ports", total = "Total Ports"."""
+    url = next(r["url"] for r in pkg["resources"]
+               if (r.get("format") or "").upper() == "CSV" and r.get("url"))
+    rows = list(csv.DictReader(io.StringIO(fetch_csv(url))))
+
+    def total(col: str) -> int:
+        n = 0
+        for r in rows:
+            try:
+                n += int(float(r.get(col) or 0))
+            except ValueError:
+                pass
+        return n
+
+    with_dc = sum(1 for r in rows if float(r.get("dc_count") or 0) > 0)
+    networks = Counter((r.get("ev_network") or "").strip() or "(blank)" for r in rows)
+    cities = Counter((r.get("city") or "").strip() or "(blank)" for r in rows)
+    return "\n".join([
+        "Station data is as of March 2026 (from the U.S. DOE Alternative Fuels Data Center); "
+        "April 10, 2026 is only the date the California Energy Commission published this list.",
+        f"{len(rows):,} existing public charging STATIONS within one mile of a designated "
+        "Alternative Fuel Corridor (one row per station).",
+        f"Ports at these stations (units are PORTS, not stations or chargers): "
+        f"{total('dc_count'):,} DC fast charging ports; {total('l2_count'):,} Level 2 ports; "
+        f"{total('total'):,} ports in total.",
+        f"Stations with at least one DC fast charging port: {with_dc:,} of {len(rows):,}.",
+        "Stations by charging network (top 6): "
+        + ", ".join(f"{k}: {v} stations" for k, v in networks.most_common(6)) + ".",
+        "Stations by city (top 6): "
+        + ", ".join(f"{k}: {v} stations" for k, v in cities.most_common(6)) + ".",
+    ])
+
+
 SPECIAL = {
+    "afdc-ev-charging-stations-within-one-mile-of-an-afc-april-10-2026": _afdc_stations,
     "awarded-nevi-1-3-stations-july-14-2026": _nevi_stations,
     "vehicle-fuel-type-count-by-zip-code": _dmv_fuel_counts,
     "vehicle-fuel-economy": _carb_fuel_economy,
 }
 
-SPECIAL_KIND = {"awarded-nevi-1-3-stations-july-14-2026": "CSV download (counts computed in code)"}
+SPECIAL_KIND = {
+    "awarded-nevi-1-3-stations-july-14-2026": "CSV download (counts computed in code)",
+    "afdc-ev-charging-stations-within-one-mile-of-an-afc-april-10-2026": "CSV download (counts computed in code)",
+}
 
 
 def profile_dataset(dataset_id: str) -> dict:

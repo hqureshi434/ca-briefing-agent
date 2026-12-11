@@ -9,27 +9,35 @@ the interrupted one runs again. One summarize_dataset call per dataset is the un
 """
 import asyncio
 import json
+import re
 import os
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import date
 from typing import Optional
 
-import uvicorn
-from datetime import date
-from crewai import Agent, Task
-from crewai.tools import tool
-from dapr.ext.workflow import DaprWorkflowClient
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
-import litellm
-from litellm import completion
-from pydantic import BaseModel
+# Tracing must be set up BEFORE crewai is imported: crewai's own telemetry sets a global
+# TracerProvider on import, and the first provider set wins. No-op unless
+# OTEL_EXPORTER_OTLP_ENDPOINT is set.
+import tracing
 
-from diagrid.agent.crewai import DaprWorkflowAgentRunner
+TRACING_ON = tracing.setup()
 
-import data_ca
-import graph
+import litellm  # noqa: E402
+import uvicorn  # noqa: E402
+from crewai import Agent, Task  # noqa: E402
+from crewai.tools import tool  # noqa: E402
+from dapr.ext.workflow import DaprWorkflowClient  # noqa: E402
+from fastapi import FastAPI  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+from litellm import completion  # noqa: E402
+from pydantic import BaseModel  # noqa: E402
+
+from diagrid.agent.crewai import DaprWorkflowAgentRunner  # noqa: E402
+
+import data_ca  # noqa: E402
+import graph  # noqa: E402
 
 MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 SUMMARY_DELAY_SECONDS = float(os.environ.get("SUMMARY_DELAY_SECONDS", "0"))
@@ -49,6 +57,22 @@ PINNED = [
     ("evse-deployment-and-grid-evaluation-edge", "EVSE Deployment and Grid Evaluation (EDGE)"),
 ]
 PINNED_TITLES = dict(PINNED)
+
+# One-line limit per dataset for the brief's "Data limits" list (written in code, see write_brief).
+LIMITS = {
+    "vehicle-fuel-type-count-by-zip-code":
+        "registrations only; no sales, charging, or causes of change.",
+    "awarded-nevi-1-3-stations-july-14-2026":
+        "one snapshot (July 14, 2026) of NEVI-funded awards only; no chargers outside NEVI and no change over time.",
+    "afdc-ev-charging-stations-within-one-mile-of-an-afc-april-10-2026":
+        "one snapshot (station data as of March 2026) of stations near designated corridors only; no stations away from corridors and no change over time.",
+    "vehicle-fuel-economy":
+        "vehicle models through model year 2019; says nothing about adoption.",
+    "clean-transportation-program":
+        "funding awarded; not chargers in operation.",
+    "evse-deployment-and-grid-evaluation-edge":
+        "modeled charging loads and forecast grid headroom; not measured demand.",
+}
 
 # What each dataset measures, and what it cannot show. Passed to the summary prompt so each
 # summary covers only its own dataset's scope. Only the DMV counts can show adoption.
@@ -158,6 +182,12 @@ def find_datasets(question: str) -> str:
 def summarize_dataset(dataset_id: str, question: str, run_id: str) -> str:
     """Read one data.ca.gov dataset (by id) and summarize what it says about the question.
     Call once per dataset id from find_datasets, in order. Pass the run id from the task."""
+    with tracing.tracer.start_as_current_span(
+            "summarize_dataset", attributes={"run_id": run_id, "dataset_id": dataset_id}):
+        return _summarize_dataset(dataset_id, question, run_id)
+
+
+def _summarize_dataset(dataset_id: str, question: str, run_id: str) -> str:
     global _kill_on_dataset
     ids = [d for d, _ in PINNED]
     n = ids.index(dataset_id) + 1 if dataset_id in ids else 0
@@ -189,7 +219,10 @@ def summarize_dataset(dataset_id: str, question: str, run_id: str) -> str:
         "In 3 to 5 sentences, say what this dataset shows that is relevant to the question. "
         "Cover only what this dataset measures. Use specific numbers and dates exactly as "
         "given in the facts; never add, subtract, or estimate numbers, and when the facts give "
-        "a complete breakdown, list every category. Do not claim trends, growth, or causes "
+        "a complete breakdown, list every category. When the facts give an overall total "
+        "(for example 'all light-duty'), state that total. Keep every unit exactly as the facts "
+        "label it (ports are ports, stations are stations; never call ports chargers or "
+        "stations). Do not claim trends, growth, or causes "
         "the data cannot show. End with one sentence on what this dataset does not cover.",
         usage)
     # Graph write at the END of the step, MERGE only (see graph.py): if this step is
@@ -199,6 +232,35 @@ def summarize_dataset(dataset_id: str, question: str, run_id: str) -> str:
     log_metrics(f"dataset-{n}", time.monotonic() - t0, usage["prompt"], usage["completion"])
     return (f"[{dataset_id}] {meta['title']} ({meta['publisher']}; {meta['kind']}; "
             f"{meta['url']})\n{summary}")
+
+
+_NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def _numbers(text: str) -> set[str]:
+    return {m.replace(",", "").rstrip(".") for m in _NUM.findall(text)}
+
+
+def _check_brief(body: str, allowed_text: str) -> str:
+    """Enforce in code what the prompt asks for: keep the answer paragraph and the bullets,
+    drop anything after the last bullet (the limits list is added in code), and drop any
+    bullet that contains a number found in none of the summaries (a derived figure)."""
+    allowed = _numbers(allowed_text)
+    kept, in_bullets = [], False
+    for line in body.strip().splitlines():
+        is_bullet = line.lstrip().startswith(("- ", "* ", "• "))
+        if is_bullet:
+            in_bullets = True
+        elif in_bullets and line.strip():
+            break  # first non-bullet text after the list: the brief ends with the bullets
+        unknown = _numbers(line) - allowed
+        if is_bullet and unknown:
+            log(f"WRITE BRIEF dropped a bullet with numbers not in any summary: {sorted(unknown)}")
+            continue
+        if unknown:
+            log(f"WRITE BRIEF warning: answer paragraph has numbers not in any summary: {sorted(unknown)}")
+        kept.append(line)
+    return "\n".join(kept).strip()
 
 
 @tool("write_brief", result_as_answer=True)
@@ -212,17 +274,32 @@ def write_brief(question: str, summaries: str) -> str:
         f"Write a short evidence-based brief answering this question:\n{question}\n\n"
         f"Use only these dataset summaries:\n{summaries}\n\n"
         "Format: a one-paragraph answer, then 4 to 6 bullet points with specific numbers, each "
-        "ending with the dataset title in parentheses. Note any limits of the data. "
+        "ending with the dataset title in parentheses. When a summary gives a complete "
+        "breakdown (for example every NEVI station status), include every category in the "
+        "bullet. Keep every unit exactly as the summary states it (ports are ports, stations "
+        "are stations; never call ports chargers). "
+        "Copy every number and date exactly from the summaries; never add, subtract, total, "
+        "or derive a number (no percent changes or growth rates unless a summary states one), "
+        "and leave out any figure the summaries do not state. For the AFDC dataset write "
+        "'<N> DC fast charging ports at <M> stations' using its numbers. "
+        "Do NOT write any sentence about what the data does not cover or its limits; a "
+        "per-dataset limits list is added after your text. "
         "Never combine a total from one category with a count from another. "
         "Claims about EV adoption or its growth may come ONLY from Vehicle Fuel Type Count by "
         "Zip Code; never attribute adoption to the other datasets. Keep each bullet to what "
         "its own dataset measures. "
         "Do not add a sources list.", usage, max_tokens=900)
+    body = _check_brief(body, summaries + question + " ".join(PINNED_TITLES.values()))
     sources = [f"- {title}: https://data.ca.gov/dataset/{ds_id}"
                for ds_id, title in PINNED if ds_id in summaries]
+    # Limits are written in code, one line per dataset and attributed to it, so the brief can
+    # never claim "the data" lacks something another dataset covers (the LLM merged them).
+    limits = [f"- {title}: {LIMITS[ds_id]}"
+              for ds_id, title in PINNED if ds_id in summaries and ds_id in LIMITS]
     log(f"WRITE BRIEF COMPLETE ({len(sources)} sources)")
     log_metrics("write-brief", time.monotonic() - t0, usage["prompt"], usage["completion"])
-    return body + "\n\nSources (data.ca.gov):\n" + "\n".join(sources)
+    return (body + "\n\nData limits (by dataset):\n" + "\n".join(limits)
+            + "\n\nSources (data.ca.gov):\n" + "\n".join(sources))
 
 
 # ── Agent ────────────────────────────────────────────────────────────────

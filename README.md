@@ -13,7 +13,8 @@ evidence-based answer from public data without digging through portals.
 1. picks the datasets to read (`find_datasets`),
 2. reads and summarizes each one (`summarize_dataset`, once per dataset), using server-side SQL
    totals for large tables and CSV statistics for downloads,
-3. writes a brief with specific numbers and a sources list (`write_brief`).
+3. writes a brief with specific numbers, a per-dataset "Data limits" list, and a sources list
+   (`write_brief`).
 
 **Expected output** for the demo question *"How fast is electric vehicle adoption growing in
 California, and how is the state building out fast charging along its highways?"*: a paragraph
@@ -189,6 +190,36 @@ ones above), the repeated work without durability is 2.5 × 29.67 s ≈ **74 sec
 | `CRASH_WAIT_SECONDS` | How long `POST /crash/run` waits before answering 202 | `600` |
 | `BRIEFING_DB` | Folder for the Relate graph | `briefing.relate` |
 | `PRICE_IN_PER_M`, `PRICE_OUT_PER_M` | USD per 1M input and output tokens, for the cost estimates in `METRICS` lines | `0.15`, `0.60` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Turns on OpenTelemetry tracing (see below). Unset means no tracing | unset |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Auth headers for the OTLP endpoint, e.g. `authorization=Bearer ...` | unset |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` or `grpc` | `http/protobuf` |
+
+## Tracing (optional, OpenTelemetry)
+
+Tracing is off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set (`tracing.py`). When it is set, the app
+sends spans to that OTLP endpoint (for example Nasiko) using the standard `OTEL_EXPORTER_OTLP_*`
+variables, and turns on the CrewAI and OpenAI instrumentors. Each `summarize_dataset` call gets its
+own span with `run_id` and `dataset_id` attributes, so before-and-after traces of a crashed run can
+be compared per dataset. The app logs only whether headers are set, never their values.
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT=...          # from your tracing backend
+export OTEL_EXPORTER_OTLP_HEADERS=...           # auth header, set in your own shell
+uv run diagrid dev run -f dev-briefing.yaml --approve   # log shows ">>> Tracing ON: ..."
+```
+
+## How the brief stays accurate
+
+- Counts that are easy to get wrong are computed in code and passed to the model as facts: the
+  NEVI status breakdown (it sums to 114), the AFDC station and port counts (from the layer's field
+  definitions: `dc_count` is "Number of DCFC Ports", so 13,636 DC fast charging **ports** at 1,978
+  **stations**), and the DMV totals per snapshot.
+- Each summary covers only what its dataset measures and ends with what it does not cover. Claims
+  about EV adoption come only from the DMV counts.
+- `write_brief` checks the model's text in code: any bullet with a number that appears in none of
+  the summaries (a derived figure, like a percent change) is dropped and logged, and the "Data
+  limits" list is written in code, one line per dataset, so the brief can't claim the data lacks
+  something another dataset reports.
 
 ## Model
 
@@ -232,7 +263,11 @@ API shutdown on Jan 14, 2027; its replacement is `gpt-6-luna`. If you run this a
   [diagridio/catalyst-quickstarts](https://github.com/diagridio/catalyst-quickstarts),
   `agents/crewai`, commit `2db163b` (`crash_test.py`). The attach-on-resend and self-kill patterns
   come from there. Built on the day: the briefing tools, the data.ca.gov access layer
-  (`data_ca.py`), the `kill_on_dataset` trigger, the Relate graph (`graph.py`), and this README.
+  (`data_ca.py`), the `kill_on_dataset` trigger, the Relate graph (`graph.py`), optional
+  OpenTelemetry tracing (`tracing.py`), the brief checks, and this README.
+- OpenTelemetry instrumentation for CrewAI and OpenAI from
+  [OpenLLMetry](https://github.com/traceloop/openllmetry) (`opentelemetry-instrumentation-crewai`,
+  `opentelemetry-instrumentation-openai`).
 - [CrewAI](https://github.com/crewAIInc/crewAI) and Diagrid's `diagrid` Python SDK
   (`DaprWorkflowAgentRunner`).
 - [Relate by Neo4j](https://github.com/relatedb/relate) (`relate-db`).
