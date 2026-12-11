@@ -270,12 +270,23 @@ kills the container partway through dataset 4; Nasiko restarts it on its own (ab
 the resumed run waits for a live request; `nasiko chat -a <agent> "id=nasiko-ev-2"` attaches
 and returns the brief. Step starts for that run: datasets 1-3 once each, dataset 4 twice
 (killed, then resumed), 5 and 6 once; the brief cites all 6 datasets. Both requests appear in
-`nasiko observe sessions` (before: 23 s, 4,505 tokens; after: 39 s, 9,654 tokens).
+Nasiko's observability as sessions (numbers below).
 
 **Nasiko traces:** each A2A request is its own session in Nasiko's observability, with latency,
-tokens and cost. For `nasiko-ev-2`: before the crash, 23 s and 4,505 tokens (datasets 1 to 3
-and the start of 4); after the restart, 39 s and 9,654 tokens (dataset 4 again, 5, 6 and the
-brief). The finished datasets were not paid for twice.
+tokens and cost. Token counts below use Nasiko's definitions: **input** is uncached prompt
+tokens, **cached** is prompt tokens served from the provider's cache (billed at half price),
+and **total** is input + cached + output, i.e. every token the model processed.
+
+| `nasiko-ev-2` session | Covers | Duration | LLM calls | Input | Cached | Output | Total | Cost |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before the crash | datasets 1 to 3, start of 4 | 23.0 s, shown as "timed out" | 5 | 3,515 | 0 | 990 | 4,505 | $0.0011 |
+| After the restart | dataset 4 again, 5, 6, brief | 39.2 s | 5 | 4,970 | 2,176 | 2,508 | 9,654 | $0.0024 |
+
+The before-crash request never completed (the container was killed mid-request), so Nasiko
+records it as timed out; its spans and tokens up to the kill are still recorded. In the web app,
+the after-restart session reads "5K in + 2.5K out" with cached tokens shown per call (1,152 on
+one call and 1,024 on another; 2,176 in all). The finished datasets 1 to 3 appear only in the
+first session: nothing was paid for twice.
 
 **Finding: router vs durable execution.** Nasiko's LLM router accepts a model call only if it
 carries the trace context of a live A2A request. Durable execution breaks that assumption: the
