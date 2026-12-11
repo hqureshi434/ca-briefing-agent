@@ -42,6 +42,10 @@ import data_ca  # noqa: E402
 import graph  # noqa: E402
 
 MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+# Behind an OpenAI-compatible router (OPENAI_BASE_URL set, e.g. on Nasiko), send every model
+# through litellm's OpenAI provider: a bare "gemini-..." name would otherwise go to Google.
+if os.environ.get("OPENAI_BASE_URL") and "/" not in MODEL:
+    MODEL = f"openai/{MODEL}"
 SUMMARY_DELAY_SECONDS = float(os.environ.get("SUMMARY_DELAY_SECONDS", "0"))
 CRASH_WAIT_SECONDS = int(os.environ.get("CRASH_WAIT_SECONDS", "600"))
 
