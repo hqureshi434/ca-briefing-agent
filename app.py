@@ -21,7 +21,8 @@ from typing import Optional
 # Tracing must be set up BEFORE crewai is imported: crewai's own telemetry sets a global
 # TracerProvider on import, and the first provider set wins. No-op unless
 # OTEL_EXPORTER_OTLP_ENDPOINT is set.
-import tracing
+import runtime_env  # noqa: F401  (first: writable HOME on read-only hosts)
+import tracing  # noqa: E402
 
 TRACING_ON = tracing.setup()
 
